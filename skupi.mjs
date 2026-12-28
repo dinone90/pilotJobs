@@ -1,8 +1,7 @@
 // Pokreće se na GitHubu svaki dan i gradi site/index.html
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { chromium } from "playwright";
-
-const preglednik = await chromium.launch({ headless: true });
+const preglednik = await chromium.launch();
 
 // Ime|Država|adresa   (dodaj svoje retke)
 const IZVORI = `
@@ -55,23 +54,15 @@ const PILOT = /pilot|first officer|co-?pilot|cadet|second officer|flight crew|co
 const KARIJERA = /career|jobs?\b|vacanc|join|karijer|zaposl|karriere|stellen|empleo|recruit|work.with/i;
 
 async function obicno(url) {
-  const r = await fetch(url, {
-    headers: { "user-agent": "Mozilla/5.0 (compatible; PilotJobsBot/1.0)" },
-    signal: AbortSignal.timeout(20000),
-  });
+  const r = await fetch(url, { headers: { "user-agent": "Mozilla/5.0 (pracenje oglasa)" }, signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error("HTTP " + r.status);
   const html = await r.text();
   return [...html.matchAll(/<a\b[^>]*?href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi)].flatMap(m => {
     try {
       const u = new URL(m[1].replaceAll("&amp;", "&"), r.url);
       if (!u.protocol.startsWith("http")) return [];
-      return [{
-        url: u.href,
-        title: m[2].replace(/<[^>]*>/g, " ").replaceAll("&amp;", "&").replace(/\s+/g, " ").trim(),
-      }];
-    } catch {
-      return [];
-    }
+      return [{ url: u.href, title: m[2].replace(/<[^>]*>/g, " ").replaceAll("&amp;", "&").replace(/\s+/g, " ").trim() }];
+    } catch { return []; }
   });
 }
 
@@ -80,33 +71,19 @@ async function uPregledniku(url) {
   try {
     const r = await tab.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
     if (r && r.status() >= 400) throw new Error("HTTP " + r.status());
-    await tab.waitForTimeout(5000);
-    return await tab.$$eval("a[href]", a =>
-      a.filter(x => x.href.startsWith("http"))
-        .map(x => ({ url: x.href, title: (x.textContent || "").replace(/\s+/g, " ").trim() }))
-    );
-  } finally {
-    await tab.close();
-  }
+    await tab.waitForTimeout(5000); // oglasi se često učitaju naknadno
+    return await tab.$$eval("a[href]", a => a.filter(x => x.href.startsWith("http"))
+      .map(x => ({ url: x.href, title: (x.textContent || "").replace(/\s+/g, " ").trim() })));
+  } finally { await tab.close(); }
 }
 
+// Prvo brzi dohvat; preglednik ako ne uspije ili ne nađe pilotske poveznice
 async function stranica(url) {
-  let linkovi;
-  try {
-    linkovi = await obicno(url);
-  } catch (e) {
-    try {
-      return await uPregledniku(url);
-    } catch {
-      throw e;
-    }
-  }
+  let linkovi, greska;
+  try { linkovi = await obicno(url); } catch (e) { greska = e; }
   if (linkovi?.some(l => PILOT.test(l.title))) return linkovi;
-  try {
-    return await uPregledniku(url);
-  } catch {
-    return linkovi;
-  }
+  try { return await uPregledniku(url); }
+  catch (e) { if (linkovi) return linkovi; throw e; }
 }
 
 async function izvor([ime, drzava, url]) {
@@ -117,64 +94,72 @@ async function izvor([ime, drzava, url]) {
     const ostale = await Promise.allSettled(dalje.map(stranica));
     const sve = prva.concat(ostale.flatMap(x => x.value ?? []));
     const vidjeno = new Set();
-    for (const l of sve) {
+    for (const l of sve)
       if (l.title.length > 8 && l.title.length < 140 && PILOT.test(l.title) && !vidjeno.has(l.url)) {
-        vidjeno.add(l.url);
-        out.oglasi.push(l);
+        vidjeno.add(l.url); out.oglasi.push(l);
       }
-    }
-  } catch (e) {
-    out.greska = (e?.message || String(e)).split("\n")[0];
-  }
+  } catch (e) { out.greska = e.message.split("\n")[0]; }
   return out;
 }
 
 let stanje = {};
-try {
-  stanje = JSON.parse(readFileSync("stanje.json", "utf8"));
-} catch {}
-
+try { stanje = JSON.parse(readFileSync("stanje.json", "utf8")); } catch {}
 const danas = new Date().toISOString().slice(0, 10);
 const rezultati = [];
+for (let i = 0; i < IZVORI.length; i += 4) rezultati.push(...await Promise.all(IZVORI.slice(i, i + 4).map(izvor)));
 
-try {
-  for (let i = 0; i < IZVORI.length; i += 4) {
-    rezultati.push(...await Promise.all(IZVORI.slice(i, i + 4).map(izvor)));
-  }
+// Otkrivanje novih poslodavaca preko Adzuna API-ja
+const DRZAVE = { gb:["UK",["pilot","first officer"]], de:["Njemačka",["pilot","first officer"]], at:["Austrija",["pilot"]],
+  ch:["Švicarska",["pilot"]], nl:["Nizozemska",["pilot","first officer"]], be:["Belgija",["pilot"]], fr:["Francuska",["pilote de ligne","first officer"]],
+  it:["Italija",["pilota","first officer"]], es:["Španjolska",["piloto","first officer"]], pl:["Poljska",["pilot","first officer"]] };
+const ZRAKOPLOVNI = /first officer|co-?pilot|second officer|captain|cadet|a3[2-5]0|b7[3-8]7|atr ?[47]2|king air|citation|pc-?12|airline|aircraft|flight|helicopter|linienpilot|pilote de ligne|pilota (di|d')|piloto (de )?(avi|l[ií]nea)|pilot(\/in)? *\(?[mwfd]\//i;
+const NIJE = /drone|uav|project|projekt|plant|programme manager|simulator technician|harbour|maritime|formula|test rig/i;
 
-  const prviPut = !Object.keys(stanje).length;
-  for (const r of rezultati) {
-    for (const o of r.oglasi) {
-      stanje[o.url] ??= prviPut ? "2000-01-01" : danas;
-      o.novo = (Date.parse(danas) - Date.parse(stanje[o.url])) / 864e5 < 3;
-    }
+async function adzuna() {
+  const { ADZUNA_ID: id, ADZUNA_KEY: key } = process.env;
+  if (!id || !key) { console.log("Adzuna ključevi nisu postavljeni, preskačem."); return []; }
+  const firme = new Map(), vidjeno = new Set();
+  for (const [kod, [drzava, pojmovi]] of Object.entries(DRZAVE)) for (const pojam of pojmovi) {
+    try {
+      const u = `https://api.adzuna.com/v1/api/jobs/${kod}/search/1?` + new URLSearchParams(
+        { app_id:id, app_key:key, title_only:pojam, results_per_page:"50", max_days_old:"45", sort_by:"date" });
+      const r = await fetch(u, { signal: AbortSignal.timeout(20000) });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      for (const j of (await r.json()).results ?? []) {
+        const title = j.title.replace(/<[^>]*>/g, "");
+        if (vidjeno.has(j.id) || !ZRAKOPLOVNI.test(title) || NIJE.test(title)) continue;
+        vidjeno.add(j.id);
+        const ime = j.company?.display_name ?? "Nepoznat poslodavac", k = ime + drzava;
+        if (!firme.has(k)) firme.set(k, { ime, drzava, url: j.redirect_url, oglasi: [], greska: "", auto: true });
+        firme.get(k).oglasi.push({ title, url: j.redirect_url, kljuc: "adz:" + j.id });
+      }
+    } catch (e) { console.log("Adzuna", kod, e.message); }
   }
-  writeFileSync("stanje.json", JSON.stringify(stanje, null, 2));
-} finally {
-  await preglednik.close();
+  console.log("Otkriveno poslodavaca:", firme.size);
+  return [...firme.values()];
 }
+rezultati.push(...await adzuna());
+const prviPut = !Object.keys(stanje).length;
+for (const r of rezultati) for (const o of r.oglasi) {
+  stanje[o.kljuc ?? o.url] ??= prviPut ? "2000-01-01" : danas;
+  o.novo = (Date.parse(danas) - Date.parse(stanje[o.kljuc ?? o.url])) / 864e5 < 3;
+}
+await preglednik.close();
+writeFileSync("stanje.json", JSON.stringify(stanje));
 
+// ocjena i napomena (prosinac 2026.)
 const OCJENE = {
-  "Enter Air": ["da", "FO od 200 h, frozen ATPL. Selekcija planirana za listopad 2026."],
-  "Wizz Air": ["da", "Cadet FO od 140 h."],
-  "Ryanair": ["da", "Cadet program ispod 700 h."],
-  "Transavia": ["uvjet", "Svjež APS MCC, ICAO 6."],
-  "SunExpress": ["uvjet", "Non-rated, dob 21–39."],
-  "Aegean": ["uvjet", "Non-rated FO, EU pravo rada."],
-  "Condor": ["uvjet", "Potreban njemački."],
-  "Eurowings": ["uvjet", "Provjeri sate i jezik."],
-  "Binter": ["uvjet", "Španjolski 4+."],
-  "Air Europa": ["uvjet", "Španjolski 6."],
-  "Jet2": ["uvjet", "Potrebna UK licenca."],
-  "airBaltic": ["uvjet", "Prijave zatvorene u studenom."],
-  "Luxair": ["uvjet", "U listopadu bez mjesta."],
-  "LOT": ["uvjet", "Uvjeti nisu objavljeni."],
-  "Norwegian": ["ne", "Non-rated traži 1500 h."],
-  "easyJet": ["ne", "Non-rated traži 1000 h."],
-  "Smartwings": ["ne", "Tražio type rating."],
+  "Enter Air":["da","FO od 200 h, frozen ATPL. Selekcija planirana za listopad 2026."],
+  "Wizz Air":["da","Cadet FO od 140 h."], "Ryanair":["da","Cadet program ispod 700 h."],
+  "Transavia":["uvjet","Svjež APS MCC, ICAO 6."], "SunExpress":["uvjet","Non-rated, dob 21–39."],
+  "Aegean":["uvjet","Non-rated FO, EU pravo rada."], "Condor":["uvjet","Potreban njemački."],
+  "Eurowings":["uvjet","Provjeri sate i jezik."], "Binter":["uvjet","Španjolski 4+."],
+  "Air Europa":["uvjet","Španjolski 6."], "Jet2":["uvjet","Potrebna UK licenca."],
+  "airBaltic":["uvjet","Prijave zatvorene u studenom."], "Luxair":["uvjet","U listopadu bez mjesta."],
+  "LOT":["uvjet","Uvjeti nisu objavljeni."], "Norwegian":["ne","Non-rated traži 1500 h."],
+  "easyJet":["ne","Non-rated traži 1000 h."], "Smartwings":["ne","Tražio type rating."]
 };
-
-for (const r of rezultati) [r.ocjena, r.napomena] = OCJENE[r.ime] ?? ["?", ""];
+for (const r of rezultati) [r.ocjena, r.napomena] = OCJENE[r.ime] ?? ["?", r.auto ? "otkriveno automatski" : ""];
 const podaci = JSON.stringify(rezultati).replaceAll("<", "\\u003c");
 
 mkdirSync("site", { recursive: true });
@@ -206,8 +191,8 @@ mark{background:var(--a);border-radius:3px;padding:0 4px;font-weight:600}
 <h1>PILOT POSLOVI</h1><small>Zadnja provjera: ${danas}</small><div class="pista"></div>
 <div class="brojke" id="b"></div>
 <div class="alati"><input id="q" placeholder="Traži firmu ili oglas"><select id="c"><option value="">Sve države</option></select>
-<select id="f"><option value="">Sve</option><option value="da">Odgovara mi</option><option value="uvjet">Uz uvjet</option><option value="ne">Zasad ne</option><option value="novo">Samo novo</option><option value="oglasi">S oglasima</option><option value="moje">Moje prijave</option></select></div>
-<div id="l"></div><p id="p"></p></main>
+<select id="f"><option value="">Sve</option><option value="da">Odgovara mi</option><option value="uvjet">Uz uvjet</option><option value="ne">Zasad ne</option><option value="auto">Otkrivene firme</option><option value="novo">Samo novo</option><option value="oglasi">S oglasima</option><option value="moje">Moje prijave</option></select></div>
+<div id="l"></div><p id="p"></p><p><a href="https://www.adzuna.co.uk">Jobs by Adzuna</a></p></main>
 <script>
 const D=${podaci},$=i=>document.getElementById(i);
 let M={};try{M=JSON.parse(localStorage.pilot||"{}")}catch{}
@@ -220,7 +205,7 @@ for(const [n,t] of [[D.length,"izvora"],[D.reduce((s,r)=>s+r.oglasi.length,0),"p
 const red={da:0,uvjet:1,"?":2,ne:3};
 function draw(){
  const q=$("q").value.toLowerCase(),f=$("f").value,c=$("c").value;
- const L=D.filter(r=>(!c||r.drzava===c)&&(r.ime+r.oglasi.map(o=>o.title).join()).toLowerCase().includes(q)&&(!f||(f==="novo"?novo(r):f==="oglasi"?r.oglasi.length:f==="moje"?M[r.ime]?.s:r.ocjena===f)))
+ const L=D.filter(r=>(!c||r.drzava===c)&&(r.ime+r.oglasi.map(o=>o.title).join()).toLowerCase().includes(q)&&(!f||(f==="novo"?novo(r):f==="oglasi"?r.oglasi.length:f==="auto"?r.auto:f==="moje"?M[r.ime]?.s:r.ocjena===f)))
   .sort((a,b)=>novo(b)-novo(a)||red[a.ocjena]-red[b.ocjena]);
  $("l").textContent="";$("p").textContent=L.length?"":"Nema rezultata za ovaj filter.";
  for(const r of L){
