@@ -139,6 +139,26 @@ async function adzuna() {
   return [...firme.values()];
 }
 rezultati.push(...await adzuna());
+
+// Google Alerts (RSS/Atom): ovdje dodaj adrese ostalih upozorenja
+const FEEDOVI = ["https://www.google.com/alerts/feeds/00034568856378454603/2621448712630457451"];
+const tekst = s => s.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"')
+  .replaceAll("&#39;", "'").replaceAll("&amp;", "&").replace(/<[^>]*>/g, "");
+const alerts = { ime: "Google Alerts", drzava: "Europa", url: "https://www.google.com/alerts", oglasi: [], greska: "", auto: true };
+for (const f of FEEDOVI) {
+  try {
+    const r = await fetch(f, { signal: AbortSignal.timeout(20000) });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    for (const [, unos] of (await r.text()).matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+      const naslov = unos.match(/<title[^>]*>([\s\S]*?)<\/title>/)?.[1];
+      const href = unos.match(/<link href="([^"]+)"/)?.[1]?.replaceAll("&amp;", "&");
+      if (!naslov || !href) continue;
+      const url = new URL(href).searchParams.get("url") ?? href;
+      if (url.startsWith("http")) alerts.oglasi.push({ title: tekst(naslov), url });
+    }
+  } catch (e) { alerts.greska = e.message; }
+}
+rezultati.push(alerts);
 const prviPut = !Object.keys(stanje).length;
 for (const r of rezultati) for (const o of r.oglasi) {
   stanje[o.kljuc ?? o.url] ??= prviPut ? "2000-01-01" : danas;
